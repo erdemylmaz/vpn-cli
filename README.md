@@ -76,7 +76,7 @@ Only one tunnel runs at a time. To switch profiles: `vpn stop && vpn start <othe
 
 1. It tests Anthropic and every server in `~/.vpn/ssh-hosts` **without a VPN**. A server counts as reachable only when it sends its SSH greeting, because some networks accept the connection and then stay silent.
 2. If all of it works, directly or through the jump host, every VPN stays closed, including one you left on.
-3. If something is blocked, it opens OpenVPN and checks that this helped. If not, it tries Cloudflare WARP. If nothing helps, it closes both and tries again 10 minutes later.
+3. If something is blocked, it opens OpenVPN and checks that this helped. If not, it tries Cloudflare WARP. If nothing helps, it closes both and tries again later (10 minutes for Anthropic, an hour for ssh).
 
 A VPN it opened is closed on the next network, and for a few seconds every 30 minutes to see whether it is still needed.
 
