@@ -58,7 +58,8 @@ is_running() {
   pid=$(cat "$PIDFILE" 2>/dev/null) || return 1
   [[ -n "$pid" ]] || return 1
   # ps -p works regardless of process owner; kill -0 fails for root-owned procs from a normal user
-  ps -p "$pid" >/dev/null 2>&1
+  # after a crash or reboot the pid may belong to another program, which must never be killed
+  [[ "$(ps -p "$pid" -o comm= 2>/dev/null)" == *openvpn* ]]
 }
 
 running_profile() {
@@ -85,6 +86,8 @@ require_bin() {
 
 cmd_start() {
   require_bin
+  local keep=0
+  if [[ "${1:-}" == --keep ]]; then keep=1; shift; fi
   local profile
   profile=$(resolve_profile "${1:-}")
   if [[ -z "$profile" ]]; then
@@ -99,6 +102,7 @@ cmd_start() {
   require_config "$cfg" || return 1
   if is_running; then
     local cur; cur=$(running_profile)
+    if (( keep )); then touch "$VPN_DIR/keep"; fi
     echo "already running (pid $(cat "$PIDFILE"), profile: ${cur:-?})"
     if [[ -n "$cur" && "$cur" != "$profile" ]]; then
       echo "  to switch: vpn stop && vpn start $profile" >&2
@@ -107,8 +111,17 @@ cmd_start() {
   fi
   rm -f "$PIDFILE" "$RUN_PROFILE_FILE"
   echo "starting vpn [profile: $(display_profile "$profile")] (sudo password may be required)…"
+  # A campus DNS server only answers inside the campus. Sent into the tunnel it times out and every name
+  # lookup on the Mac fails, so keep those servers on the direct route and leave the DNS settings alone.
+  local dns_args=() dns route
+  route=$(default_route)
+  for dns in $(network_dns "${route#* }"); do
+    [[ "$dns" == "${route% *}" ]] || dns_args+=(--route "$dns" 255.255.255.255 net_gateway)
+  done
+  if (( ${#dns_args[@]} )); then dns_args+=(--dns-updown disable); fi
   sudo "$OPENVPN_BIN" \
     --config "$cfg" \
+    ${dns_args[@]+"${dns_args[@]}"} \
     --cd "$VPN_DIR" \
     --daemon openvpn-vpnwrap \
     --writepid "$PIDFILE" \
@@ -121,6 +134,7 @@ cmd_start() {
   done
   if is_running; then
     echo "$profile" > "$RUN_PROFILE_FILE"
+    if (( keep )); then touch "$VPN_DIR/keep"; fi
     echo "started (pid $(cat "$PIDFILE"), profile: $(display_profile "$profile")) — logs: $LOGFILE"
   else
     echo "failed to start; tail of log:" >&2
@@ -135,6 +149,7 @@ cmd_stop() {
     rm -f "$PIDFILE" "$RUN_PROFILE_FILE"
     return 0
   fi
+  rm -f "$VPN_DIR/keep"
   local pid; pid=$(cat "$PIDFILE")
   echo "stopping (pid $pid)…"
   if ! sudo kill "$pid"; then
@@ -308,12 +323,291 @@ cmd_use() {
   echo "default profile set to: $name"
 }
 
+# --- automatic mode ---------------------------------------------------------
+# `vpn auto run` is started by launchd on login, on every network change and once a minute.
+# It tests Anthropic and every ssh server without a VPN, opens one only when that fails, and closes it when
+# nothing needs it any more.
+
+AUTO_LABEL="com.erdemylmaz.vpn-auto"
+AUTO_PLIST="$HOME/Library/LaunchAgents/$AUTO_LABEL.plist"
+AUTO_OWNED="$VPN_DIR/auto.owned"     # gateway of the network auto mode opened a VPN for
+AUTO_LOG="$VPN_DIR/auto.log"
+AUTO_LOCK="$VPN_DIR/auto.lock"
+AUTO_COOLDOWN="$VPN_DIR/auto.cooldown"
+AUTO_STATE="$VPN_DIR/auto.state"     # network that last passed every test without a VPN
+LAST_NET="$VPN_DIR/auto.net"         # network seen by the previous run
+KEEP_FILE="$VPN_DIR/keep"            # `vpn start --keep`: auto mode must not close this tunnel
+HOSTS_FILE="$VPN_DIR/ssh-hosts"
+CHECK_URL="${VPN_CHECK_URL:-https://api.anthropic.com}"
+WARP_CLI="${WARP_CLI:-/usr/local/bin/warp-cli}"
+TAILSCALE="${TAILSCALE:-/usr/local/bin/tailscale}"
+
+alog() {
+  printf '%s %s\n' "$(date '+%F %T')" "$*" >> "$AUTO_LOG"
+  if [[ -t 1 ]]; then echo "$*"; fi
+}
+limited() { /usr/bin/perl -e 'alarm shift; exec @ARGV' "$@"; }   # limited <seconds> cmd...
+
+# The physical default route. OpenVPN's 0/1 + 128/1 routes do not replace it.
+default_route() { netstat -rn -f inet | awk '!f && $1=="default" && $NF !~ /^utun/ && $4 !~ /^utun/ {print $2, $4; f=1}'; }   # no awk exit: SIGPIPE + pipefail
+
+# Any HTTP status proves DNS, TCP and TLS all work; an open port does not (eduroam fakes those).
+http_ok()   { [[ "$(curl -s -o /dev/null -m 6 -w '%{http_code}' "$@" 2>/dev/null || true)" != 000 ]]; }
+online()    { http_ok "$CHECK_URL" || { sleep 1; http_ok "$CHECK_URL"; }; }
+
+# DNS servers this network handed out, private ones only
+network_dns() { # <dev>
+  ipconfig getpacket "$1" 2>/dev/null | sed -n 's/^domain_name_server (ip_mult): {\(.*\)}/\1/p' | tr -d ' ' | tr ',' '\n' |
+    grep -E '^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)' || true
+}
+
+# DNS typed in by hand (1.1.1.1, 8.8.8.8) is blocked on many networks: go back to automatic when it does not answer
+repair_dns() { # <dev>
+  local service first
+  service=$(networksetup -listnetworkserviceorder | grep -B1 "Device: $1)" | sed -n 's/^([0-9]*) //p' | head -1 || true)
+  [[ -n "$service" ]] || return 0
+  first=$(networksetup -getdnsservers "$service" | head -1)
+  [[ "$first" =~ ^[0-9a-fA-F.:]+$ ]] || return 0      # already automatic
+  if dig +short +time=2 +tries=2 "@$first" apple.com 2>/dev/null | grep -qE '^[0-9]'; then return 0; fi
+  if networksetup -setdnsservers "$service" Empty; then alog "manual DNS $first does not answer here: back to automatic"; sleep 1; fi
+}
+captive()   { ! curl -s -m 5 http://captive.apple.com/hotspot-detect.html | grep >/dev/null Success; }
+
+warp_connected() { [[ -x "$WARP_CLI" ]] && limited 5 "$WARP_CLI" status 2>/dev/null | grep >/dev/null 'update: Connect'; }
+
+auto_start_openvpn() {
+  # a tunnel that comes up but carries no traffic is worse than none, so prove it
+  cmd_start >/dev/null 2>&1 || return 1
+  echo "$1" > "$AUTO_OWNED"
+  local _
+  for _ in 1 2 3 4; do sleep 2; if http_ok "$CHECK_URL"; then drop_dead_ssh; return 0; fi; done
+  cmd_stop >/dev/null 2>&1 || true
+  rm -f "$AUTO_OWNED"
+  return 1
+}
+
+auto_start_warp() {
+  [[ -x "$WARP_CLI" ]] || return 1
+  limited 8 "$WARP_CLI" connect >/dev/null 2>&1 || return 1
+  local _
+  for _ in 1 2 3 4; do sleep 2; if http_ok "$CHECK_URL"; then drop_dead_ssh; return 0; fi; done
+  limited 8 "$WARP_CLI" disconnect >/dev/null 2>&1 || true
+  return 1
+}
+
+heal_tailscale() {
+  # Only when it is meant to be on: a deliberate `tailscale down` stays down.
+  [[ -x "$TAILSCALE" ]] || return 0
+  limited 5 "$TAILSCALE" status >/dev/null 2>&1 && return 0
+  limited 5 "$TAILSCALE" debug prefs 2>/dev/null | grep >/dev/null '"WantRunning": true' || return 0
+  is_running && return 0     # Tailscale ignores the tunnel, so nothing changes while one is up
+  http_ok "https://controlplane.tailscale.com/key?v=142" || return 0
+  if limited 25 "$TAILSCALE" up --accept-routes --timeout=20s >/dev/null 2>&1; then
+    alog "tailscale: reconnected"
+  else
+    alog "tailscale: reachable but did not reconnect"
+  fi
+}
+
+# --- ssh checks ---
+hosts()     { [[ -f "$HOSTS_FILE" ]] && awk '!/^#/ && NF>1 && $1!="jump" {print $1, $2, ($3 ? $3 : 22)}' "$HOSTS_FILE" || true; }
+jump_host() { [[ -f "$HOSTS_FILE" ]] && awk '$1=="jump" {print $2; exit}' "$HOSTS_FILE" || true; }
+
+greets() { # <address> <port>: an SSH greeting, not just an open port
+  /usr/bin/perl -MIO::Socket::INET -e '
+      $SIG{ALRM} = sub { exit 1 }; alarm 5;
+      my $s = IO::Socket::INET->new(PeerAddr=>$ARGV[0], PeerPort=>$ARGV[1], Timeout=>4) or exit 1;
+      my $l = <$s>; exit(defined $l && $l =~ /^SSH-/ ? 0 : 1)' "$1" "$2" 2>/dev/null
+}
+
+jump_ok() {
+  local jump; jump=$(jump_host)
+  [[ -n "$jump" ]] && limited 25 ssh -o BatchMode=yes -o ConnectTimeout=20 "$jump" true </dev/null >/dev/null 2>&1
+}
+
+# Prints "<name> direct|blocked" for every server, tested at the same time.
+ssh_scan() {
+  local name addr port
+  while read -r name addr port; do
+    ( if greets "$addr" "$port"; then echo "$name direct"; else echo "$name blocked"; fi ) &
+  done < <(hosts)
+  wait
+}
+
+# Succeeds when ssh needs a tunnel. If the jump host works, it does not: ssh goes through that, and a server
+# that is silent even from there is down, which no tunnel can fix.
+ssh_needs_vpn() { ssh_scan | grep ' blocked$' >/dev/null && ! jump_ok; }
+
+# What fails on the bare network: "Anthropic", "ssh" or nothing.
+whats_blocked() {
+  local _ ok=0
+  if [[ -n "${VPN_SIMULATE_BLOCKED:-}" ]]; then echo "$VPN_SIMULATE_BLOCKED"; return; fi
+  for _ in 1 2 3; do if http_ok "$CHECK_URL"; then ok=1; break; fi; sleep 2; done
+  if (( ! ok )); then echo Anthropic; elif ssh_needs_vpn; then echo ssh; fi
+}
+
+blocked_count() { ssh_scan | grep -c ' blocked$' || true; }
+
+# Did the VPN fix it? Anthropic is already proven by auto_start_*; for ssh the jump host or more servers must answer.
+delivers() { # <why> <servers blocked before>
+  [[ "$1" == Anthropic ]] || jump_ok || (( $(blocked_count) < $2 ))
+}
+
+# A route change kills every open connection, but a shared ssh connection (ControlMaster) keeps looking alive and
+# every new ssh hangs on it. Drop them, so the next ssh connects again.
+drop_dead_ssh() {
+  local sock
+  for sock in "$HOME"/.ssh/cm/* "$HOME"/.ssh/cm-*; do
+    if [[ -S "$sock" ]]; then limited 3 ssh -O exit -o ControlPath="$sock" shared </dev/null >/dev/null 2>&1 || rm -f "$sock"; fi
+  done
+}
+
+vpn_off() {
+  if is_running; then cmd_stop >/dev/null 2>&1 || true; fi
+  if warp_connected; then limited 8 "$WARP_CLI" disconnect >/dev/null 2>&1 || true; fi
+  rm -f "$AUTO_OWNED" "$KEEP_FILE"
+  drop_dead_ssh
+}
+
+fresh() { [[ -f "$1" && "$(cat "$1")" == "$2" ]] && (( $(date +%s) - $(stat -f %m "$1") < $3 )); }  # <file> <content> <seconds>
+
+auto_run() {
+  local route gw dev why before wait vpn=""
+  route=$(default_route)
+  [[ -n "$route" ]] || return 0      # offline
+  gw=${route% *}; dev=${route#* }
+  if is_running || warp_connected; then vpn=1; else rm -f "$AUTO_OWNED" "$KEEP_FILE"; fi
+
+  if [[ -n "$vpn" ]]; then
+    if [[ -f "$KEEP_FILE" ]] && is_running; then return 0; fi
+    # Chosen for this network and still working. macOS cannot test the bare network behind a full tunnel, so
+    # every 30 minutes it is closed for a moment to see whether it is still needed.
+    if [[ -z "${VPN_FORCE:-}" ]] && fresh "$AUTO_OWNED" "$gw" 1800 && online; then return 0; fi
+    vpn_off; sleep 1
+  elif [[ -z "${VPN_FORCE:-}" ]] && fresh "$AUTO_STATE" "$gw $dev" 300 && http_ok "$CHECK_URL"; then
+    # Anthropic is tested every minute, every ssh server on a network change and every 5 minutes
+    heal_tailscale; return 0
+  fi
+
+  # a different network also changes every route
+  if [[ -z "$vpn" && -f "$LAST_NET" && "$(cat "$LAST_NET")" != "$gw $dev" ]]; then drop_dead_ssh; fi
+  echo "$gw $dev" > "$LAST_NET"
+  repair_dns "$dev"
+  why=$(whats_blocked)
+  if [[ -z "$why" ]]; then
+    if [[ -n "$vpn" ]]; then alog "Anthropic and ssh work without a VPN: closed it"; fi
+    rm -f "$AUTO_COOLDOWN"
+    heal_tailscale
+    echo "$gw $dev" > "$AUTO_STATE"
+    return 0
+  fi
+
+  if captive; then return 0; fi                               # sign-in page or no internet: a VPN cannot help
+  wait=600; if [[ "$why" == ssh ]]; then wait=3600; fi
+  if fresh "$AUTO_COOLDOWN" "$gw $why" "$wait"; then return 0; fi  # nothing helped a moment ago: do not flap
+
+  before=0
+  if [[ "$why" == ssh ]]; then before=$(blocked_count); fi
+  alog "$why is blocked on this network: trying OpenVPN"
+  if auto_start_openvpn "$gw" && delivers "$why" "$before"; then alog "connected through OpenVPN"; return 0; fi
+  vpn_off
+  alog "OpenVPN did not help: trying WARP"
+  if auto_start_warp && delivers "$why" "$before"; then echo "$gw" > "$AUTO_OWNED"; alog "connected through WARP"; return 0; fi
+  vpn_off
+  alog "no VPN fixes $why here: all closed, next try in $((wait / 60)) minutes"
+  echo "$gw $why" > "$AUTO_COOLDOWN"
+}
+
+auto_locked_run() {
+  # /usr/bin/lockf releases the lock when the process dies, so a crash cannot wedge it
+  if [[ -z "${VPN_AUTO_LOCKED:-}" ]]; then
+    VPN_AUTO_LOCKED=1 exec /usr/bin/lockf -s -t 45 -k "$AUTO_LOCK" "$0" auto run
+  fi
+  if [[ -f "$AUTO_LOG" ]] && (( $(stat -f %z "$AUTO_LOG") > 1000000 )); then mv "$AUTO_LOG" "$AUTO_LOG.1"; fi
+  auto_run
+}
+
+auto_on() {
+  local self; self="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+  mkdir -p "$(dirname "$AUTO_PLIST")"
+  cat > "$AUTO_PLIST" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>$AUTO_LABEL</string>
+<key>ProgramArguments</key><array><string>$self</string><string>auto</string><string>run</string></array>
+<key>EnvironmentVariables</key><dict><key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string></dict>
+<key>RunAtLoad</key><true/>
+<key>StartInterval</key><integer>60</integer>
+<key>WatchPaths</key><array><string>/private/var/run/resolv.conf</string><string>/Library/Preferences/SystemConfiguration</string></array>
+<key>AbandonProcessGroup</key><true/>
+<key>StandardErrorPath</key><string>$VPN_DIR/auto.err.log</string>
+</dict></plist>
+PLIST
+  launchctl bootout "gui/$(id -u)/$AUTO_LABEL" 2>/dev/null || true
+  local _
+  for _ in 1 2 3 4 5; do
+    if launchctl bootstrap "gui/$(id -u)" "$AUTO_PLIST" 2>/dev/null; then echo "automatic mode: ON (survives restarts)"; return 0; fi
+    sleep 1
+  done
+  echo "error: launchd refused $AUTO_PLIST" >&2; return 1
+}
+
+auto_off() {
+  launchctl bootout "gui/$(id -u)/$AUTO_LABEL" 2>/dev/null || true
+  rm -f "$AUTO_PLIST"
+  echo "automatic mode: OFF"
+}
+
+auto_status() {
+  if launchctl print "gui/$(id -u)/$AUTO_LABEL" >/dev/null 2>&1; then echo "auto: ON"; else echo "auto: OFF"; fi
+  cmd_status
+  if warp_connected; then echo "warp: CONNECTED"; else echo "warp: off"; fi
+  if limited 5 "$TAILSCALE" status >/dev/null 2>&1; then echo "tailscale: UP"; else echo "tailscale: DOWN (ssh uses the jump host)"; fi
+  if online; then echo "anthropic: OK"; else echo "anthropic: UNREACHABLE"; fi
+  local name how jump reach=""
+  jump=$(jump_host)
+  if [[ -n "$jump" ]] && jump_ok; then reach="OK via $jump"; else reach="UNREACHABLE"; fi
+  while read -r name how; do
+    [[ "$how" == direct ]] && echo "ssh $name: OK direct" || echo "ssh $name: $reach"
+  done < <(ssh_scan)
+  if [[ -f "$AUTO_LOG" ]]; then echo; tail -n 5 "$AUTO_LOG"; fi
+}
+
+cmd_auto() {
+  case "${1:-status}" in
+    on)     auto_on ;;
+    off)    auto_off ;;
+    run)    if [[ -t 1 ]]; then export VPN_FORCE=1; fi; auto_locked_run ;;
+    status) auto_status ;;
+    *) echo "usage: vpn auto [on|off|run|status]" >&2; return 1 ;;
+  esac
+}
+
+# For ssh_config `Match ... exec`: succeeds when <host> gives no SSH greeting directly, so ssh should jump.
+# The answer is remembered per network, because probing on every connection is slow and looks like a scan.
+cmd_needs_jump() {
+  local host="${1:?host}" port="${2:-22}" dir="$VPN_DIR/ssh-cache" key f age
+  mkdir -p "$dir"
+  key="$(default_route)-$(is_running && cat "$PIDFILE" || true)-$host-$port"
+  f="$dir/$(printf '%s' "$key" | tr -c 'A-Za-z0-9.\n' _)"
+  if [[ -f "$f" ]]; then
+    age=$(( $(date +%s) - $(stat -f %m "$f") ))
+    if [[ "$(cat "$f")" == jump ]]; then (( age < 120 )) && return 0; else (( age < 300 )) && return 1; fi
+  fi
+  if greets "$host" "$port"; then
+    echo direct > "$f"; return 1
+  fi
+  echo jump > "$f"; return 0
+}
+
 cmd_help() {
   cat <<EOF
 vpn — openvpn wrapper with multi-profile support
 
 usage:
   vpn start [profile]   start vpn (default profile if omitted)
+  vpn start --keep [p]  same, and automatic mode leaves it open
   vpn stop              stop vpn
   vpn restart [profile] stop + start
   vpn status            running state, pid, uptime, profile
@@ -322,6 +616,10 @@ usage:
   vpn use <profile>     set the default profile
   vpn logs [N|-f]       last N lines (default 50), or follow
   vpn config [cmd] [p]  path|edit|show, optional profile
+  vpn auto [status]     automatic mode: state of every VPN and Anthropic access
+  vpn auto on|off       fix access by itself on login and on every network change
+  vpn auto run          check and fix once, now
+  vpn needs-jump <host> for ssh_config: succeeds when ssh is blocked on this network
   vpn help              this help
 
 profiles:
@@ -347,6 +645,8 @@ case "${1:-help}" in
   use|default)         shift; cmd_use "$@" ;;
   logs|log|tail)       shift; cmd_logs "$@" ;;
   config|conf)         shift; cmd_config "$@" ;;
+  auto)                shift; cmd_auto "$@" ;;
+  needs-jump)          shift; cmd_needs_jump "$@" ;;
   help|-h|--help|"")   cmd_help ;;
   *) echo "unknown command: $1" >&2; cmd_help; exit 1 ;;
 esac

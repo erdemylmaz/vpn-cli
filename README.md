@@ -31,8 +31,9 @@ cd ~/Documents/personal/vpn
 
 1. `brew install openvpn` if missing
 2. creates `~/.vpn/` with mode 700
-3. symlinks `./vpn` into `~/.local/bin/vpn` (must be on `PATH`)
-4. with `--sudoers`: installs `/etc/sudoers.d/vpn` so `vpn start` / `stop` never prompt for a password
+3. copies `./vpn` to `~/.local/lib/vpn/` and links `~/.local/bin/vpn` to it (must be on `PATH`)
+4. with `--sudoers`: installs `/etc/sudoers.d/vpn` so `vpn start` / `stop` never prompt for a password (automatic mode needs this)
+5. switches on [automatic mode](#automatic-mode)
 
 If `~/.local/bin` isn't on your `PATH`, the installer warns you. Add to `~/.zshrc`:
 
@@ -69,6 +70,39 @@ vpn start work  # one-shot to another profile
 
 Only one tunnel runs at a time. To switch profiles: `vpn stop && vpn start <other>`.
 
+## Automatic mode
+
+`vpn auto on` (the installer runs it) starts a small launchd job. It runs at login, on every network change and once a minute, and survives restarts.
+
+1. It tests Anthropic and every server in `~/.vpn/ssh-hosts` **without a VPN**. A server counts as reachable only when it sends its SSH greeting, because some networks accept the connection and then stay silent.
+2. If all of it works, directly or through the jump host, every VPN stays closed, including one you left on.
+3. If something is blocked, it opens OpenVPN and checks that this helped. If not, it tries Cloudflare WARP. If nothing helps, it closes both and tries again later (10 minutes for Anthropic, an hour for ssh).
+
+A VPN it opened is closed on the next network, and for a few seconds every 30 minutes to see whether it is still needed.
+
+| Command | Description |
+|---|---|
+| `vpn auto` | state of every VPN, Anthropic, and each server |
+| `vpn auto run` | test and fix now |
+| `vpn auto on` / `off` | switch automatic mode |
+| `vpn start --keep` | open the VPN and stop automatic mode from closing it |
+
+It also repairs two causes of "the VPN is on and nothing loads":
+
+- The network's own DNS servers keep a direct route, because they do not answer through a tunnel.
+- A DNS server typed in by hand goes back to automatic when it does not answer on this network.
+
+Tailscale is reconnected when its control server is reachable. On macOS it ignores the tunnel, so on a network that blocks it, ssh uses the jump host.
+
+`~/.vpn/ssh-hosts` holds `<name> <address> [port]` per line, plus `jump <ssh alias>` for a host you can reach over HTTPS. To make plain `ssh` use the jump host only when needed, put this at the **end** of `~/.ssh/config`:
+
+```
+Match host 203.0.113.10,203.0.113.11 exec "$HOME/.local/bin/vpn needs-jump %h %p"
+    ProxyJump my-jump-host
+```
+
+Log: `~/.vpn/auto.log`. After editing `vpn` in this repo, run `./install.sh` again: launchd may not read `~/Documents`, so it uses an installed copy.
+
 ## Files
 
 | Path | Purpose |
@@ -79,7 +113,7 @@ Only one tunnel runs at a time. To switch profiles: `vpn stop && vpn start <othe
 | `~/.vpn/client.ovpn` | legacy single-config fallback (still honored if no profiles exist) |
 | `~/.vpn/openvpn.pid` | written by openvpn at start |
 | `~/.vpn/openvpn.log` | openvpn log output |
-| `~/.local/bin/vpn` | symlink to `./vpn` in this repo |
+| `~/.local/bin/vpn` | symlink to the installed copy, `~/.local/lib/vpn/vpn` |
 | `/etc/sudoers.d/vpn` | passwordless sudo rule (if installed) |
 
 ## Environment overrides

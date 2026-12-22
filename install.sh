@@ -5,6 +5,7 @@ set -euo pipefail
 REPO_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SCRIPT="$REPO_DIR/vpn"
 BIN_DIR="$HOME/.local/bin"
+LIB_DIR="$HOME/.local/lib/vpn"   # launchd may not read ~/Documents, so the installed copy lives here
 VPN_DIR="$HOME/.vpn"
 OPENVPN_BIN="/opt/homebrew/sbin/openvpn"
 
@@ -30,8 +31,10 @@ say "creating $VPN_DIR and $VPN_DIR/profiles"
 mkdir -p "$VPN_DIR/profiles"
 chmod 700 "$VPN_DIR" "$VPN_DIR/profiles"
 
-# 3. symlink ~/.local/bin/vpn -> repo
-mkdir -p "$BIN_DIR"
+# 3. install a copy and link ~/.local/bin/vpn to it (re-run after editing the repo)
+mkdir -p "$BIN_DIR" "$LIB_DIR"
+install -m 0755 "$SCRIPT" "$LIB_DIR/vpn"
+SCRIPT="$LIB_DIR/vpn"
 if [[ -e "$BIN_DIR/vpn" || -L "$BIN_DIR/vpn" ]]; then
   current_target=$(readlink "$BIN_DIR/vpn" 2>/dev/null || echo "")
   if [[ "$current_target" != "$SCRIPT" ]]; then
@@ -40,7 +43,6 @@ if [[ -e "$BIN_DIR/vpn" || -L "$BIN_DIR/vpn" ]]; then
   fi
 fi
 ln -sf "$SCRIPT" "$BIN_DIR/vpn"
-chmod +x "$SCRIPT"
 say "linked $BIN_DIR/vpn -> $SCRIPT"
 
 # 4. PATH check
@@ -92,5 +94,8 @@ else
   say "legacy config detected at $VPN_DIR/client.ovpn (will be used as fallback)"
 fi
 
+# 7. automatic mode
+"$SCRIPT" auto on
+
 echo
-say "done. try: vpn help"
+say "done. try: vpn auto"
